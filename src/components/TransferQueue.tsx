@@ -100,7 +100,13 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
   return (
     <main className="flex-1 min-w-0 p-6 space-y-6">
       {lastError && (
-        <div className="p-3.5 rounded-lg border border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 flex items-center gap-2.5 text-sm text-red-700 dark:text-red-300">
+        <div
+          className={`p-3.5 rounded-lg border flex items-center gap-2.5 text-sm ${
+            rtcStatus === 'reconnecting'
+              ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+              : 'border-red-200 dark:border-red-900/60 bg-red-50/70 dark:bg-red-950/30 text-red-700 dark:text-red-300'
+          }`}
+        >
           <AlertCircle className="w-4 h-4 shrink-0" />
           <span>{lastError}</span>
         </div>
@@ -452,16 +458,18 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
                     {(item.status === 'transferring' ||
                       item.status === 'hashing_prefix' ||
                       item.status === 'verifying' ||
-                      item.status === 'completed') && (
+                      item.status === 'completed' ||
+                      item.status === 'error' ||
+                      item.status === 'cancelled') && (
                       <div className="space-y-1.5">
                         <div className="h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
                           <div
                             className={`h-full transition-all duration-150 ${
                               item.status === 'completed'
                                 ? 'bg-emerald-600'
-                                : item.status === 'hashing_prefix'
-                                  ? 'bg-amber-500'
-                                  : item.stallWarning
+                                : item.status === 'error' || item.status === 'cancelled'
+                                  ? 'bg-red-500'
+                                  : item.status === 'hashing_prefix' || item.stallWarning
                                     ? 'bg-amber-500'
                                     : 'bg-blue-600'
                             }`}
@@ -477,7 +485,11 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
                               ? `${formatSpeed(item.speedBps)} · ETA ${formatEta(item.etaSeconds)}`
                               : item.status === 'completed'
                                 ? 'Завершено'
-                                : ''}
+                                : item.status === 'error'
+                                  ? 'Ошибка'
+                                  : item.status === 'cancelled'
+                                    ? 'Отменено'
+                                    : ''}
                           </span>
                         </div>
                         {item.status === 'transferring' && item.stallWarning && (

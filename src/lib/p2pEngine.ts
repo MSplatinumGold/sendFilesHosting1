@@ -42,8 +42,11 @@ const ICE_STORAGE_KEY = 'p2p_bridge_ice_servers';
 const PC_ID_STORAGE_KEY = 'p2p_bridge_pc_id';
 const PC_NAME_STORAGE_KEY = 'p2p_bridge_pc_name';
 const STALL_TIMEOUT_MS = 10_000;
+const DISCONNECT_GRACE_MS = 15_000;
+const WRITE_BATCH_BYTES = 1048576; // 1 МБ пакетная запись на диск
 const STALL_DIAGNOSTIC_MESSAGE =
   'Данные не поступают уже >10 сек. Проверьте ошибку во вкладке "Передачи" на телефоне; если там тоже 0%, отключите UDP-фильтр в zapret на ПК или добавьте TURN-сервер в переменные Render';
+const RECONNECTING_NOTICE = 'Временный обрыв связи, ожидание восстановления...';
 
 export interface EngineSnapshot {
   wsStatus: WsStatus;
@@ -79,8 +82,12 @@ interface IncomingContext {
   hasher?: IHasher;
   expectedWriteOffset: number;
   bytesReceived: number;
+  flushedBytes: number;
   resumeOffset: number;
   lastDbPersistBytes: number;
+  pendingChunks: Uint8Array[];
+  pendingBytes: number;
+  pendingStartOffset: number;
   writeChain: Promise<void>;
   cancelled: boolean;
   startedAt: number;
@@ -221,6 +228,7 @@ export class P2PBridgeEngine {
   private speedTrackers = new Map<string, { lastTime: number; lastBytes: number }>();
   private uiNotifyTimer: ReturnType<typeof setTimeout> | null = null;
   private stallTimer: ReturnType<typeof setInterval> | null = null;
+  private disconnectGraceTimer: ReturnType<typeof setTimeout> | null = null;
 
   private onSnapshot: (snapshot: EngineSnapshot) => void;
   private onAuthExpired: (reason: string) => void;
@@ -353,6 +361,10 @@ export class P2PBridgeEngine {
     if (this.stallTimer) {
       clearInterval(this.stallTimer);
       this.stallTimer = null;
+    }
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
     }
   }
 
@@ -607,19 +619,52 @@ export class P2PBridgeEngine {
       if (this.pc !== pc) return;
       switch (pc.connectionState) {
         case 'connected':
+          if (this.disconnectGraceTimer) {
+            clearTimeout(this.disconnectGraceTimer);
+            this.disconnectGraceTimer = null;
+          }
+          if (this.lastError === RECONNECTING_NOTICE) {
+            this.lastError = null;
+          }
           this.rtcStatus = 'connected';
           this.startStatsMonitor(pc);
           break;
         case 'failed':
+          if (this.disconnectGraceTimer) {
+            clearTimeout(this.disconnectGraceTimer);
+            this.disconnectGraceTimer = null;
+          }
           this.rtcStatus = 'failed';
           this.transportRoute = 'unknown';
           this.lastError = 'Не удалось установить WebRTC-соединение (проверьте NAT/TURN)';
           this.abortActiveTransfers('Разрыв WebRTC-соединения');
           break;
         case 'disconnected':
+          this.rtcStatus = 'reconnecting';
+          this.lastError = RECONNECTING_NOTICE;
+          if (!this.disconnectGraceTimer) {
+            this.disconnectGraceTimer = setTimeout(() => {
+              this.disconnectGraceTimer = null;
+              if (this.pc === pc && pc.connectionState !== 'connected') {
+                this.rtcStatus = 'failed';
+                this.transportRoute = 'unknown';
+                this.lastError = 'Соединение со смартфоном не восстановилось за 15 сек';
+                this.abortActiveTransfers('Соединение со смартфоном закрыто');
+                this.emitNow();
+              }
+            }, DISCONNECT_GRACE_MS);
+          }
+          break;
         case 'closed':
+          if (this.disconnectGraceTimer) {
+            clearTimeout(this.disconnectGraceTimer);
+            this.disconnectGraceTimer = null;
+          }
           this.rtcStatus = 'idle';
           this.transportRoute = 'unknown';
+          if (this.lastError === RECONNECTING_NOTICE) {
+            this.lastError = null;
+          }
           this.abortActiveTransfers('Соединение со смартфоном закрыто');
           break;
         default:
@@ -751,6 +796,10 @@ export class P2PBridgeEngine {
   }
 
   private cleanupPeerConnection(): void {
+    if (this.disconnectGraceTimer) {
+      clearTimeout(this.disconnectGraceTimer);
+      this.disconnectGraceTimer = null;
+    }
     if (this.statsTimer) {
       clearInterval(this.statsTimer);
       this.statsTimer = null;
@@ -784,6 +833,64 @@ export class P2PBridgeEngine {
     this.pendingIceCandidates = [];
   }
 
+  private async flushIncomingBuffer(ctx: IncomingContext): Promise<void> {
+    if (ctx.pendingBytes === 0 || ctx.pendingChunks.length === 0) {
+      return;
+    }
+    const merged = new Uint8Array(ctx.pendingBytes);
+    let pos = 0;
+    for (const chunk of ctx.pendingChunks) {
+      merged.set(chunk, pos);
+      pos += chunk.byteLength;
+    }
+    const writeOffset = ctx.pendingStartOffset;
+    const writeLen = ctx.pendingBytes;
+    ctx.pendingChunks = [];
+    ctx.pendingBytes = 0;
+
+    if (ctx.storageMode === 'fs_disk' && ctx.writable) {
+      if (writeOffset !== ctx.expectedWriteOffset) {
+        await ctx.writable.seek(writeOffset);
+      }
+      await ctx.writable.write(merged);
+      ctx.expectedWriteOffset = writeOffset + writeLen;
+      ctx.flushedBytes = Math.max(ctx.flushedBytes, writeOffset + writeLen);
+    } else if (ctx.storageMode === 'blob_memory' && ctx.blobChunks) {
+      ctx.blobChunks.push(merged);
+      ctx.flushedBytes = Math.max(ctx.flushedBytes, writeOffset + writeLen);
+    }
+  }
+
+  private finalizeAbortedIncoming(transferId: string, ctx: IncomingContext): void {
+    ctx.cancelled = true;
+    void ctx.writeChain
+      .catch(() => {})
+      .then(async () => {
+        try {
+          if (ctx.storageMode === 'fs_disk' && ctx.writable) {
+            await this.flushIncomingBuffer(ctx);
+            await ctx.writable.close().catch(() => {});
+            ctx.writable = undefined;
+          }
+        } catch {
+          // ignore flush errors on abort
+        }
+        if (ctx.handle && ctx.flushedBytes > 0) {
+          await saveIncompleteTransfer({
+            key: makeTransferKey(ctx.offer.fileName, ctx.offer.fileSize),
+            transferId,
+            fileName: ctx.offer.fileName,
+            relativePath: ctx.offer.relativePath,
+            fileSize: ctx.offer.fileSize,
+            bytesReceived: ctx.flushedBytes,
+            updatedAt: Date.now(),
+            handle: ctx.handle,
+          });
+          await this.refreshIncompleteRecords();
+        }
+      });
+  }
+
   private abortActiveTransfers(reason: string): void {
     for (const [id, ctx] of this.outgoingContexts.entries()) {
       const item = this.transfers.get(id);
@@ -793,6 +900,7 @@ export class P2PBridgeEngine {
         ctx.rejectVerified?.(new Error(reason));
         item.status = 'error';
         item.errorMessage = reason;
+        item.stallWarning = undefined;
         item.speedBps = 0;
         item.etaSeconds = null;
       }
@@ -807,25 +915,7 @@ export class P2PBridgeEngine {
           item.status === 'verifying' ||
           item.status === 'awaiting_accept')
       ) {
-        ctx.cancelled = true;
-        const writable = ctx.writable;
-        if (writable) {
-          void ctx.writeChain
-            .then(() => writable.close().catch(() => {}))
-            .catch(() => {});
-        }
-        if (ctx.handle) {
-          void saveIncompleteTransfer({
-            key: makeTransferKey(ctx.offer.fileName, ctx.offer.fileSize),
-            transferId: id,
-            fileName: ctx.offer.fileName,
-            relativePath: ctx.offer.relativePath,
-            fileSize: ctx.offer.fileSize,
-            bytesReceived: ctx.bytesReceived,
-            updatedAt: Date.now(),
-            handle: ctx.handle,
-          }).then(() => this.refreshIncompleteRecords());
-        }
+        this.finalizeAbortedIncoming(id, ctx);
         item.status = 'error';
         item.errorMessage = reason;
         item.stallWarning = undefined;
@@ -1156,8 +1246,12 @@ export class P2PBridgeEngine {
       storageMode: item.storageMode,
       expectedWriteOffset: 0,
       bytesReceived: 0,
+      flushedBytes: 0,
       resumeOffset: 0,
       lastDbPersistBytes: 0,
+      pendingChunks: [],
+      pendingBytes: 0,
+      pendingStartOffset: 0,
       writeChain: Promise.resolve(),
       cancelled: false,
       startedAt: Date.now(),
@@ -1292,8 +1386,12 @@ export class P2PBridgeEngine {
     ctx.handle = handle;
     ctx.resumeOffset = resumeOffset;
     ctx.bytesReceived = resumeOffset;
+    ctx.flushedBytes = resumeOffset;
     ctx.expectedWriteOffset = resumeOffset;
     ctx.lastDbPersistBytes = resumeOffset;
+    ctx.pendingChunks = [];
+    ctx.pendingBytes = 0;
+    ctx.pendingStartOffset = resumeOffset;
     item.resumeOffset = resumeOffset;
     item.bytesTransferred = resumeOffset;
 
@@ -1429,36 +1527,42 @@ export class P2PBridgeEngine {
       .then(async () => {
         if (ctx.cancelled || !ctx.hasher) return;
 
-        if (ctx.storageMode === 'fs_disk' && ctx.writable) {
-          if (chunkOffset !== ctx.expectedWriteOffset) {
-            await ctx.writable.seek(chunkOffset);
-          }
-          await ctx.writable.write(payloadCopy);
-          ctx.expectedWriteOffset = chunkOffset + payloadCopy.byteLength;
-        } else if (ctx.storageMode === 'blob_memory' && ctx.blobChunks) {
-          ctx.blobChunks.push(payloadCopy);
+        if (
+          ctx.pendingBytes > 0 &&
+          chunkOffset !== ctx.pendingStartOffset + ctx.pendingBytes
+        ) {
+          await this.flushIncomingBuffer(ctx);
         }
+
+        if (ctx.pendingBytes === 0) {
+          ctx.pendingStartOffset = chunkOffset;
+        }
+        ctx.pendingChunks.push(payloadCopy);
+        ctx.pendingBytes += payloadCopy.byteLength;
 
         ctx.hasher.update(payloadCopy);
         ctx.bytesReceived = Math.max(ctx.bytesReceived, chunkOffset + payloadCopy.byteLength);
         ctx.lastByteActivityAt = Date.now();
         item.stallWarning = undefined;
 
-        if (
-          ctx.handle &&
-          ctx.bytesReceived - ctx.lastDbPersistBytes >= 2 * 1024 * 1024
-        ) {
-          ctx.lastDbPersistBytes = ctx.bytesReceived;
-          void saveIncompleteTransfer({
-            key: makeTransferKey(ctx.offer.fileName, ctx.offer.fileSize),
-            transferId: ctx.offer.transferId,
-            fileName: ctx.offer.fileName,
-            relativePath: ctx.offer.relativePath,
-            fileSize: ctx.offer.fileSize,
-            bytesReceived: ctx.bytesReceived,
-            updatedAt: Date.now(),
-            handle: ctx.handle,
-          });
+        if (ctx.pendingBytes >= WRITE_BATCH_BYTES) {
+          await this.flushIncomingBuffer(ctx);
+          if (
+            ctx.handle &&
+            ctx.flushedBytes - ctx.lastDbPersistBytes >= 2 * 1024 * 1024
+          ) {
+            ctx.lastDbPersistBytes = ctx.flushedBytes;
+            void saveIncompleteTransfer({
+              key: makeTransferKey(ctx.offer.fileName, ctx.offer.fileSize),
+              transferId: ctx.offer.transferId,
+              fileName: ctx.offer.fileName,
+              relativePath: ctx.offer.relativePath,
+              fileSize: ctx.offer.fileSize,
+              bytesReceived: ctx.flushedBytes,
+              updatedAt: Date.now(),
+              handle: ctx.handle,
+            });
+          }
         }
 
         this.updateTransferMetrics(ctx.offer.transferId, ctx.bytesReceived, ctx.offer.fileSize);
@@ -1467,6 +1571,7 @@ export class P2PBridgeEngine {
       .catch((err) => {
         ctx.cancelled = true;
         item.status = 'error';
+        item.stallWarning = undefined;
         item.errorMessage = err instanceof Error ? err.message : 'Ошибка записи на диск';
         this.emitNow();
         this.sendControl({
@@ -1483,6 +1588,7 @@ export class P2PBridgeEngine {
     if (!ctx || !item) return;
 
     item.status = 'verifying';
+    item.stallWarning = undefined;
     item.sha256Expected = expectedSha256;
     item.speedBps = 0;
     item.etaSeconds = null;
@@ -1491,6 +1597,8 @@ export class P2PBridgeEngine {
     try {
       await ctx.writeChain;
       if (ctx.cancelled) return;
+
+      await this.flushIncomingBuffer(ctx);
 
       if (ctx.storageMode === 'fs_disk' && ctx.writable) {
         await ctx.writable.close();
@@ -1553,25 +1661,7 @@ export class P2PBridgeEngine {
 
     const inCtx = this.incomingContexts.get(transferId);
     if (inCtx) {
-      inCtx.cancelled = true;
-      const writable = inCtx.writable;
-      if (writable) {
-        void inCtx.writeChain
-          .then(() => writable.close().catch(() => {}))
-          .catch(() => {});
-      }
-      if (inCtx.handle && inCtx.bytesReceived > 0) {
-        void saveIncompleteTransfer({
-          key: makeTransferKey(inCtx.offer.fileName, inCtx.offer.fileSize),
-          transferId,
-          fileName: inCtx.offer.fileName,
-          relativePath: inCtx.offer.relativePath,
-          fileSize: inCtx.offer.fileSize,
-          bytesReceived: inCtx.bytesReceived,
-          updatedAt: Date.now(),
-          handle: inCtx.handle,
-        }).then(() => this.refreshIncompleteRecords());
-      }
+      this.finalizeAbortedIncoming(transferId, inCtx);
       this.incomingContexts.delete(transferId);
     }
 
@@ -1599,25 +1689,7 @@ export class P2PBridgeEngine {
 
     const inCtx = this.incomingContexts.get(transferId);
     if (inCtx) {
-      inCtx.cancelled = true;
-      const writable = inCtx.writable;
-      if (writable) {
-        void inCtx.writeChain
-          .then(() => writable.close().catch(() => {}))
-          .catch(() => {});
-      }
-      if (inCtx.handle && inCtx.bytesReceived > 0) {
-        void saveIncompleteTransfer({
-          key: makeTransferKey(inCtx.offer.fileName, inCtx.offer.fileSize),
-          transferId,
-          fileName: inCtx.offer.fileName,
-          relativePath: inCtx.offer.relativePath,
-          fileSize: inCtx.offer.fileSize,
-          bytesReceived: inCtx.bytesReceived,
-          updatedAt: Date.now(),
-          handle: inCtx.handle,
-        }).then(() => this.refreshIncompleteRecords());
-      }
+      this.finalizeAbortedIncoming(transferId, inCtx);
       this.incomingContexts.delete(transferId);
     }
 

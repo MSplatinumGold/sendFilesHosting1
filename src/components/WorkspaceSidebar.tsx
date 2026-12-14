@@ -131,10 +131,10 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-600 dark:text-slate-400">WebRTC</span>
             <span
-              className={`font-medium ${
+              className={`font-medium text-right ${
                 rtcStatus === 'connected'
                   ? 'text-emerald-700 dark:text-emerald-400'
-                  : rtcStatus === 'negotiating'
+                  : rtcStatus === 'negotiating' || rtcStatus === 'reconnecting'
                     ? 'text-amber-600 dark:text-amber-400'
                     : rtcStatus === 'failed'
                       ? 'text-red-600 dark:text-red-400'
@@ -143,6 +143,7 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
             >
               {rtcStatus === 'connected' && 'Канал открыт'}
               {rtcStatus === 'negotiating' && 'Согласование…'}
+              {rtcStatus === 'reconnecting' && 'Восстановление связи…'}
               {rtcStatus === 'failed' && 'Ошибка ICE'}
               {rtcStatus === 'idle' && 'Ожидание телефона'}
             </span>
@@ -150,8 +151,12 @@ export const WorkspaceSidebar: React.FC<WorkspaceSidebarProps> = ({
 
           <div className="pt-1">
             <div className="text-xs text-slate-500 dark:text-slate-400 mb-1">Маршрут трафика</div>
-            {rtcStatus === 'connected' ? (
-              transportRoute === 'relay' ? (
+            {rtcStatus === 'connected' || rtcStatus === 'reconnecting' ? (
+              rtcStatus === 'reconnecting' ? (
+                <div className="text-xs font-medium text-amber-700 dark:text-amber-300">
+                  Временный обрыв связи, ожидание восстановления…
+                </div>
+              ) : transportRoute === 'relay' ? (
                 <div className="text-xs font-semibold text-amber-700 dark:text-amber-300">
                   🟡 Через TURN-релей
                 </div>

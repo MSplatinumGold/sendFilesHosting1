@@ -40,3 +40,10 @@
 - [x] Внедрить булевый `sendControl`, логирование/диагностику `handleBinaryChunk`, детектор простоя >10 сек в карточке `TransferQueue.tsx` и вывод `msg.reason` при `file:cancel`.
 - [x] Обновить `tests/protocol.test.ts`, `spec.md`, `progress.md` и подтвердить прохождение `npm test`, `npm run lint`, `npm run build`.
 - **Критерий готовности**: Кадр `32768 + 24` байта укладывается в SCTP 64 КиБ, все тесты и сборка проходят без ошибок.
+
+## Этап 8. Пакетная запись 1 МБ и устойчивость к кратковременному `disconnected`
+- [x] Внедрить пакетную запись на диск по 1 МБ (`1 048 576` Б) в `src/lib/p2pEngine.ts` (`pendingChunks`, `pendingBytes`, `pendingStartOffset`, `flushIncomingBuffer`, `finalizeAbortedIncoming`) с гарантированным сбросом остатка при завершении, отмене и обрыве и сохранением `flushedBytes` в IndexedDB.
+- [x] Добавить 15-секундный grace period при `connectionState === 'disconnected'` (`rtcStatus = 'reconnecting'`, предупреждение и отмена таймера при возврате в `'connected'`) в `src/lib/p2pEngine.ts` и `src/components/WorkspaceSidebar.tsx`.
+- [x] Сохранить отображение прогресс-бара и объёма `bytesTransferred / fileSize` для статусов `error` и `cancelled` в `src/components/TransferQueue.tsx`.
+- [x] Обновить `spec.md`, `plan.md`, `progress.md` и подтвердить прохождение `npm test`, `npm run lint`, `npm run build`.
+- **Критерий готовности**: Запись крупных файлов ускорена за счёт 1 МБ батчей, кратковременный `disconnected` не сбрасывает активную передачу, тесты и сборка проходят без ошибок.

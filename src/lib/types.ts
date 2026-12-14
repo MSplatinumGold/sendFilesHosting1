@@ -1,6 +1,6 @@
 export type ServerWakeState = 'waking' | 'ready' | 'unreachable';
 export type WsStatus = 'disconnected' | 'connecting' | 'online';
-export type RtcStatus = 'idle' | 'negotiating' | 'connected' | 'failed';
+export type RtcStatus = 'idle' | 'negotiating' | 'connected' | 'reconnecting' | 'failed';
 export type TransportRoute = 'unknown' | 'p2p' | 'relay';
 export type TransferDirection = 'incoming' | 'outgoing';
 export type TransferFilter = 'all' | 'incoming' | 'outgoing' | 'resumable';
