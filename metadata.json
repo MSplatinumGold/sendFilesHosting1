@@ -1,0 +1,6 @@
+{
+  "name": "P2P Мост",
+  "description": "Прямая двусторонняя передача файлов до 15 ГБ между Android и ПК через WebRTC DataChannel",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
