@@ -1,7 +1,8 @@
 // Единый протокол P2P-моста (строго соответствует PROTOCOL.md)
 
 export const DATA_CHANNEL_NAME = 'file-transfer';
-export const DEFAULT_CHUNK_SIZE = 65536; // 64 КБ
+export const DEFAULT_CHUNK_SIZE = 32768; // 32 КБ (с 24B заголовком = 32792 Б < SCTP 64 КиБ)
+export const MAX_CHUNK_SIZE = 65536; // 64 КБ (обратная совместимость при приёме)
 export const BINARY_HEADER_SIZE = 24; // 16 байт UUID + 8 байт uint64 byteOffset
 export const BACKPRESSURE_HIGH_WATERMARK = 1048576; // 1 МБ
 export const BACKPRESSURE_LOW_WATERMARK = 262144; // 256 КБ
@@ -213,9 +214,9 @@ export function encodeChunkPacket(
   if (bigOffset < 0n) {
     throw new Error(`byteOffset must be non-negative, got ${bigOffset}`);
   }
-  if (payload.byteLength > DEFAULT_CHUNK_SIZE) {
+  if (payload.byteLength > MAX_CHUNK_SIZE) {
     throw new Error(
-      `Payload exceeds max chunk size (${DEFAULT_CHUNK_SIZE}): ${payload.byteLength}`
+      `Payload exceeds max chunk size (${MAX_CHUNK_SIZE}): ${payload.byteLength}`
     );
   }
 
@@ -252,10 +253,17 @@ export function decodeChunkPacket(frame: ArrayBuffer | Uint8Array): DecodedChunk
     throw new Error(`byteOffset exceeds MAX_SAFE_INTEGER: ${bigOffset}`);
   }
 
+  const payload = bytes.subarray(BINARY_HEADER_SIZE);
+  if (payload.byteLength > MAX_CHUNK_SIZE) {
+    throw new Error(
+      `Decoded payload exceeds max chunk size (${MAX_CHUNK_SIZE}): ${payload.byteLength}`
+    );
+  }
+
   return {
     transferId,
     byteOffset: Number(bigOffset),
-    payload: bytes.subarray(BINARY_HEADER_SIZE),
+    payload,
   };
 }
 

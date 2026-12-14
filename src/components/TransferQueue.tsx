@@ -461,7 +461,9 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
                                 ? 'bg-emerald-600'
                                 : item.status === 'hashing_prefix'
                                   ? 'bg-amber-500'
-                                  : 'bg-blue-600'
+                                  : item.stallWarning
+                                    ? 'bg-amber-500'
+                                    : 'bg-blue-600'
                             }`}
                             style={{ width: `${percent}%` }}
                           />
@@ -478,6 +480,12 @@ export const TransferQueue: React.FC<TransferQueueProps> = ({
                                 : ''}
                           </span>
                         </div>
+                        {item.status === 'transferring' && item.stallWarning && (
+                          <div className="mt-2 p-2.5 rounded-lg border border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 flex items-start gap-2 text-xs text-amber-800 dark:text-amber-300 leading-relaxed">
+                            <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400" />
+                            <span>{item.stallWarning}</span>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

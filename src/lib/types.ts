@@ -33,5 +33,6 @@ export interface TransferItem {
   resumableBytes?: number;
   storageMode: 'fs_disk' | 'blob_memory';
   errorMessage?: string;
+  stallWarning?: string;
   createdAt: number;
 }

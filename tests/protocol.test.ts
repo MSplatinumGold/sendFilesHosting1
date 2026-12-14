@@ -3,6 +3,7 @@ import { createSHA256 } from 'hash-wasm';
 import {
   BINARY_HEADER_SIZE,
   DEFAULT_CHUNK_SIZE,
+  MAX_CHUNK_SIZE,
   bytesToUuid,
   computeChunkRange,
   computeResumePlan,
@@ -42,18 +43,33 @@ describe('PROTOCOL.md 24-byte binary header codec', () => {
     expect(Array.from(decoded.payload)).toEqual([10, 20, 30, 40, 255]);
   });
 
-  it('supports maximum 64 KB payload and rejects oversized payload or truncated frame', () => {
+  it('uses safe 32 KB default chunks (< 64 KiB SCTP) and accepts up to 64 KB payloads for back-compat', () => {
+    expect(DEFAULT_CHUNK_SIZE).toBe(32768);
+    expect(MAX_CHUNK_SIZE).toBe(65536);
+
     const transferId = '550e8400-e29b-41d4-a716-446655440000';
-    const fullChunk = new Uint8Array(DEFAULT_CHUNK_SIZE).fill(0xab);
-    const packet = encodeChunkPacket(transferId, 0, fullChunk);
-    expect(packet.byteLength).toBe(BINARY_HEADER_SIZE + DEFAULT_CHUNK_SIZE);
 
-    const decoded = decodeChunkPacket(packet);
-    expect(decoded.payload.byteLength).toBe(DEFAULT_CHUNK_SIZE);
-    expect(decoded.payload[0]).toBe(0xab);
+    // Default 32 KB outgoing chunk + 24B header = 32792 bytes (safely under 65536 SCTP limit)
+    const defaultChunk = new Uint8Array(DEFAULT_CHUNK_SIZE).fill(0x5a);
+    const defaultPacket = encodeChunkPacket(transferId, 0, defaultChunk);
+    expect(defaultPacket.byteLength).toBe(BINARY_HEADER_SIZE + 32768);
+    expect(defaultPacket.byteLength).toBeLessThan(65536);
+    const decodedDefault = decodeChunkPacket(defaultPacket);
+    expect(decodedDefault.payload.byteLength).toBe(32768);
+    expect(decodedDefault.payload[0]).toBe(0x5a);
 
-    const oversized = new Uint8Array(DEFAULT_CHUNK_SIZE + 1);
+    // Backward-compatible 64 KB chunk decoding
+    const maxChunk = new Uint8Array(MAX_CHUNK_SIZE).fill(0xab);
+    const maxPacket = encodeChunkPacket(transferId, 0, maxChunk);
+    expect(maxPacket.byteLength).toBe(BINARY_HEADER_SIZE + MAX_CHUNK_SIZE);
+
+    const decodedMax = decodeChunkPacket(maxPacket);
+    expect(decodedMax.payload.byteLength).toBe(MAX_CHUNK_SIZE);
+    expect(decodedMax.payload[0]).toBe(0xab);
+
+    const oversized = new Uint8Array(MAX_CHUNK_SIZE + 1);
     expect(() => encodeChunkPacket(transferId, 0, oversized)).toThrow();
+    expect(() => decodeChunkPacket(new Uint8Array(BINARY_HEADER_SIZE + MAX_CHUNK_SIZE + 1))).toThrow();
     expect(() => decodeChunkPacket(new Uint8Array(23))).toThrow();
   });
 });

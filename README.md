@@ -50,7 +50,7 @@
 
 1. Загрузите репозиторий на GitHub/GitLab.
 2. В панели Render выберите **New -> Blueprint** (файл `render.yaml` подхватится автоматически) либо создайте **Web Service**:
-   - **Build Command**: `npm ci && npm run build`
+   - **Build Command**: `npm install --include=dev && npm run build`
    - **Start Command**: `npm start`
    - **Health Check Path**: `/api/health`
 3. В разделе **Environment** задайте `APP_PASSWORD` (и при необходимости `TURN_URLS`, `TURN_USERNAME`, `TURN_CREDENTIAL`). `SESSION_SECRET` Render сгенерирует автоматически.

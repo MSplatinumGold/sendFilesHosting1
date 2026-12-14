@@ -41,6 +41,9 @@ const TOKEN_STORAGE_KEY = 'p2p_bridge_token';
 const ICE_STORAGE_KEY = 'p2p_bridge_ice_servers';
 const PC_ID_STORAGE_KEY = 'p2p_bridge_pc_id';
 const PC_NAME_STORAGE_KEY = 'p2p_bridge_pc_name';
+const STALL_TIMEOUT_MS = 10_000;
+const STALL_DIAGNOSTIC_MESSAGE =
+  'Данные не поступают уже >10 сек. Проверьте ошибку во вкладке "Передачи" на телефоне; если там тоже 0%, отключите UDP-фильтр в zapret на ПК или добавьте TURN-сервер в переменные Render';
 
 export interface EngineSnapshot {
   wsStatus: WsStatus;
@@ -60,6 +63,7 @@ interface OutgoingContext {
   file: File;
   cancelled: boolean;
   sending: boolean;
+  lastByteActivityAt?: number;
   resolveAccept?: (resumeOffset: number) => void;
   rejectAccept?: (err: Error) => void;
   resolveVerified?: (ok: boolean, receivedSha256: string) => void;
@@ -80,6 +84,7 @@ interface IncomingContext {
   writeChain: Promise<void>;
   cancelled: boolean;
   startedAt: number;
+  lastByteActivityAt?: number;
 }
 
 function getOrCreatePcId(): string {
@@ -215,6 +220,7 @@ export class P2PBridgeEngine {
 
   private speedTrackers = new Map<string, { lastTime: number; lastBytes: number }>();
   private uiNotifyTimer: ReturnType<typeof setTimeout> | null = null;
+  private stallTimer: ReturnType<typeof setInterval> | null = null;
 
   private onSnapshot: (snapshot: EngineSnapshot) => void;
   private onAuthExpired: (reason: string) => void;
@@ -344,6 +350,59 @@ export class P2PBridgeEngine {
       clearInterval(this.statsTimer);
       this.statsTimer = null;
     }
+    if (this.stallTimer) {
+      clearInterval(this.stallTimer);
+      this.stallTimer = null;
+    }
+  }
+
+  private ensureStallMonitor(): void {
+    if (this.stallTimer) return;
+    this.stallTimer = setInterval(() => {
+      const now = Date.now();
+      let hasTransferring = false;
+      let changed = false;
+
+      for (const [id, item] of this.transfers.entries()) {
+        if (item.status !== 'transferring') {
+          if (item.stallWarning) {
+            item.stallWarning = undefined;
+            changed = true;
+          }
+          continue;
+        }
+
+        hasTransferring = true;
+        const inCtx = this.incomingContexts.get(id);
+        const outCtx = this.outgoingContexts.get(id);
+        const lastActivity =
+          inCtx?.lastByteActivityAt ??
+          outCtx?.lastByteActivityAt ??
+          inCtx?.startedAt;
+
+        if (item.bytesTransferred > item.resumeOffset) {
+          if (item.stallWarning) {
+            item.stallWarning = undefined;
+            changed = true;
+          }
+        } else if (
+          lastActivity !== undefined &&
+          now - lastActivity >= STALL_TIMEOUT_MS &&
+          !item.stallWarning
+        ) {
+          item.stallWarning = STALL_DIAGNOSTIC_MESSAGE;
+          changed = true;
+        }
+      }
+
+      if (!hasTransferring && this.stallTimer) {
+        clearInterval(this.stallTimer);
+        this.stallTimer = null;
+      }
+      if (changed) {
+        this.emitNow();
+      }
+    }, 2000);
   }
 
   private sendWs(payload: Record<string, unknown>): void {
@@ -611,13 +670,19 @@ export class P2PBridgeEngine {
       this.emitNow();
     };
 
+    channel.onerror = (event) => {
+      console.error('[P2P] DataChannel error:', event);
+      this.lastError = 'Ошибка WebRTC DataChannel при передаче данных';
+      this.emitThrottled();
+    };
+
     channel.onmessage = (event) => {
       if (typeof event.data === 'string') {
         try {
           const msg = JSON.parse(event.data) as DataChannelControlMessage;
           void this.handleDataChannelControl(msg);
-        } catch {
-          // ignore malformed JSON
+        } catch (err) {
+          console.warn('[P2P] Failed to parse DataChannel JSON frame:', err);
         }
       } else if (event.data instanceof ArrayBuffer) {
         this.handleBinaryChunk(event.data);
@@ -763,6 +828,7 @@ export class P2PBridgeEngine {
         }
         item.status = 'error';
         item.errorMessage = reason;
+        item.stallWarning = undefined;
         item.speedBps = 0;
         item.etaSeconds = null;
         this.incomingContexts.delete(id);
@@ -771,9 +837,17 @@ export class P2PBridgeEngine {
     this.outgoingPumpActive = false;
   }
 
-  private sendControl(msg: DataChannelControlMessage): void {
-    if (this.dc && this.dc.readyState === 'open') {
+  private sendControl(msg: DataChannelControlMessage): boolean {
+    if (!this.dc || this.dc.readyState !== 'open') {
+      console.warn('[P2P] sendControl skipped: DataChannel is not open', msg.type, msg);
+      return false;
+    }
+    try {
       this.dc.send(JSON.stringify(msg));
+      return true;
+    } catch (err) {
+      console.error('[P2P] sendControl failed:', msg.type, err);
+      return false;
     }
   }
 
@@ -865,24 +939,28 @@ export class P2PBridgeEngine {
     if (!item || !this.dc || this.dc.readyState !== 'open') return;
 
     try {
+      const sendChunkSize = Math.min(DEFAULT_CHUNK_SIZE, 32768);
       const acceptPromise = new Promise<number>((resolve, reject) => {
         ctx.resolveAccept = resolve;
         ctx.rejectAccept = reject;
       });
 
-      this.sendControl({
+      const offerSent = this.sendControl({
         type: 'file:offer',
         transferId: ctx.transferId,
         fileName: item.fileName,
         relativePath: item.relativePath,
         fileSize: item.fileSize,
-        chunkSize: DEFAULT_CHUNK_SIZE,
+        chunkSize: sendChunkSize,
       });
+      if (!offerSent) {
+        throw new Error('Не удалось отправить предложение файла (DataChannel не открыт)');
+      }
 
       const rawResumeOffset = await acceptPromise;
       if (ctx.cancelled) return;
 
-      const plan = computeResumePlan(item.fileSize, rawResumeOffset, DEFAULT_CHUNK_SIZE);
+      const plan = computeResumePlan(item.fileSize, rawResumeOffset, sendChunkSize);
       const resumeOffset = plan.resumeOffset;
       item.resumeOffset = resumeOffset;
       item.bytesTransferred = resumeOffset;
@@ -908,10 +986,13 @@ export class P2PBridgeEngine {
       if (ctx.cancelled) return;
 
       item.status = 'transferring';
+      item.stallWarning = undefined;
+      ctx.lastByteActivityAt = Date.now();
       this.speedTrackers.set(ctx.transferId, {
         lastTime: performance.now(),
         lastBytes: resumeOffset,
       });
+      this.ensureStallMonitor();
       this.emitNow();
 
       let offset = resumeOffset;
@@ -927,7 +1008,7 @@ export class P2PBridgeEngine {
         }
         if (ctx.cancelled) return;
 
-        const range = computeChunkRange(offset, item.fileSize, DEFAULT_CHUNK_SIZE);
+        const range = computeChunkRange(offset, item.fileSize, sendChunkSize);
         const sliceBuffer = await ctx.file.slice(range.start, range.end).arrayBuffer();
         const chunkBytes = new Uint8Array(sliceBuffer);
         hasher.update(chunkBytes);
@@ -936,6 +1017,8 @@ export class P2PBridgeEngine {
         dc.send(packet as Uint8Array<ArrayBuffer>);
 
         offset = range.end;
+        ctx.lastByteActivityAt = Date.now();
+        item.stallWarning = undefined;
         this.updateTransferMetrics(ctx.transferId, offset, item.fileSize);
         this.emitThrottled();
       }
@@ -945,6 +1028,7 @@ export class P2PBridgeEngine {
       const sha256 = hasher.digest('hex');
       item.sha256Expected = sha256;
       item.status = 'verifying';
+      item.stallWarning = undefined;
       item.speedBps = 0;
       item.etaSeconds = null;
       this.emitNow();
@@ -956,12 +1040,15 @@ export class P2PBridgeEngine {
         }
       );
 
-      this.sendControl({
+      const completeSent = this.sendControl({
         type: 'file:complete',
         transferId: ctx.transferId,
         totalBytes: item.fileSize,
         sha256,
       });
+      if (!completeSent) {
+        throw new Error('Не удалось отправить завершение файла (DataChannel закрыт)');
+      }
 
       const verified = await verifiedPromise;
       item.sha256Actual = verified.receivedSha256;
@@ -976,6 +1063,7 @@ export class P2PBridgeEngine {
     } catch (err) {
       if (!ctx.cancelled && item.status !== 'rejected' && item.status !== 'cancelled') {
         item.status = 'error';
+        item.stallWarning = undefined;
         item.errorMessage = err instanceof Error ? err.message : 'Ошибка отправки файла';
         item.speedBps = 0;
         item.etaSeconds = null;
@@ -1128,10 +1216,23 @@ export class P2PBridgeEngine {
         ctx.blobChunks = [];
         ctx.hasher = await createSHA256();
         ctx.hasher.init();
+        ctx.lastByteActivityAt = Date.now();
         item.status = 'transferring';
+        item.stallWarning = undefined;
         this.speedTrackers.set(transferId, { lastTime: performance.now(), lastBytes: 0 });
+        const sent = this.sendControl({ type: 'file:accept', transferId, resumeOffset: 0 });
+        if (!sent) {
+          ctx.cancelled = true;
+          ctx.blobChunks = undefined;
+          item.status = 'error';
+          item.errorMessage =
+            'Не удалось отправить подтверждение (file:accept): канал DataChannel не открыт';
+          this.incomingContexts.delete(transferId);
+          this.emitNow();
+          return;
+        }
+        this.ensureStallMonitor();
         this.emitNow();
-        this.sendControl({ type: 'file:accept', transferId, resumeOffset: 0 });
         return;
       }
 
@@ -1230,18 +1331,35 @@ export class P2PBridgeEngine {
     });
     await this.refreshIncompleteRecords();
 
+    ctx.lastByteActivityAt = Date.now();
     item.status = 'transferring';
+    item.stallWarning = undefined;
     this.speedTrackers.set(ctx.offer.transferId, {
       lastTime: performance.now(),
       lastBytes: resumeOffset,
     });
-    this.emitNow();
 
-    this.sendControl({
+    const sent = this.sendControl({
       type: 'file:accept',
       transferId: ctx.offer.transferId,
       resumeOffset,
     });
+    if (!sent) {
+      ctx.cancelled = true;
+      if (ctx.writable) {
+        await ctx.writable.close().catch(() => {});
+        ctx.writable = undefined;
+      }
+      item.status = 'error';
+      item.errorMessage =
+        'Не удалось отправить подтверждение (file:accept): канал DataChannel не открыт';
+      this.incomingContexts.delete(ctx.offer.transferId);
+      this.emitNow();
+      return;
+    }
+
+    this.ensureStallMonitor();
+    this.emitNow();
   }
 
   public rejectIncomingTransfer(transferId: string, reason = 'user_declined'): void {
@@ -1253,6 +1371,7 @@ export class P2PBridgeEngine {
     }
     if (item) {
       item.status = 'rejected';
+      item.stallWarning = undefined;
       item.errorMessage = 'Отклонено пользователем';
     }
     this.sendControl({ type: 'file:reject', transferId, reason });
@@ -1263,13 +1382,42 @@ export class P2PBridgeEngine {
     let decoded: ReturnType<typeof decodeChunkPacket>;
     try {
       decoded = decodeChunkPacket(buffer);
-    } catch {
+    } catch (err) {
+      console.warn(
+        '[P2P] Failed to decode binary chunk:',
+        err,
+        'byteLength=',
+        buffer.byteLength
+      );
+      this.lastError = `Ошибка декодирования входящего чанка (${buffer.byteLength} Б): ${
+        err instanceof Error ? err.message : String(err)
+      }`;
+      this.emitThrottled();
       return;
     }
 
     const ctx = this.incomingContexts.get(decoded.transferId);
     const item = this.transfers.get(decoded.transferId);
-    if (!ctx || !item || ctx.cancelled || !ctx.hasher) {
+    if (!ctx || !item) {
+      console.warn(
+        '[P2P] Received binary chunk for unknown transferId:',
+        decoded.transferId,
+        'offset=',
+        decoded.byteOffset,
+        'len=',
+        decoded.payload.byteLength
+      );
+      return;
+    }
+    if (ctx.cancelled || !ctx.hasher) {
+      console.warn(
+        '[P2P] Ignored binary chunk for inactive transfer:',
+        decoded.transferId,
+        'cancelled=',
+        ctx.cancelled,
+        'hasHasher=',
+        Boolean(ctx.hasher)
+      );
       return;
     }
 
@@ -1293,6 +1441,8 @@ export class P2PBridgeEngine {
 
         ctx.hasher.update(payloadCopy);
         ctx.bytesReceived = Math.max(ctx.bytesReceived, chunkOffset + payloadCopy.byteLength);
+        ctx.lastByteActivityAt = Date.now();
+        item.stallWarning = undefined;
 
         if (
           ctx.handle &&
@@ -1426,9 +1576,10 @@ export class P2PBridgeEngine {
     }
 
     item.status = 'cancelled';
+    item.stallWarning = undefined;
     item.speedBps = 0;
     item.etaSeconds = null;
-    item.errorMessage = 'Отменено';
+    item.errorMessage = 'Отменено пользователем';
 
     this.sendControl({ type: 'file:cancel', transferId, reason });
     this.emitNow();
@@ -1470,10 +1621,12 @@ export class P2PBridgeEngine {
       this.incomingContexts.delete(transferId);
     }
 
+    const cleanReason = typeof reason === 'string' && reason.trim() ? reason.trim() : 'причина не указана';
     item.status = 'cancelled';
+    item.stallWarning = undefined;
     item.speedBps = 0;
     item.etaSeconds = null;
-    item.errorMessage = `Отменено удалённой стороной (${reason})`;
+    item.errorMessage = `Отменено телефоном (${cleanReason})`;
     this.emitNow();
   }
 }
